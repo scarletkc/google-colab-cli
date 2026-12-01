@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import time
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, call, create_autospec, patch
 
 import click
 from keyring.errors import KeyringError
@@ -37,9 +38,28 @@ from colab_cli.commands import session as session_cmd
 from colab_cli.common import State
 from colab_cli.consumption import ConsumptionUserInfo
 from colab_cli.history import HistoryLogger
-from colab_cli.state import SessionState, Settings, StateStore
+from colab_cli.state import SessionState, Settings, SettingsStore, StateStore
 
 runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _restore_root_logger_handlers():
+    root_logger = logging.getLogger()
+    orig_handlers = list(root_logger.handlers)
+    orig_levels = {
+        name: logging.getLogger(name).level
+        for name in (None, "urllib3", "jupyter_kernel_client")
+    }
+    try:
+        yield
+    finally:
+        for handler in list(root_logger.handlers):
+            if handler not in orig_handlers:
+                root_logger.removeHandler(handler)
+                handler.close()
+        for name, level in orig_levels.items():
+            logging.getLogger(name).setLevel(level)
 
 
 @pytest.fixture
@@ -320,12 +340,9 @@ def test_cli_new_high_mem(mock_client, mock_store):
 
 
 def test_cli_session_resolution(mock_store, mock_common_state):
-    mock_session_state = MagicMock()
-    mock_session_state.name = "unique-session"
-    mock_session_state.endpoint = "e1"
-    mock_session_state.url = "http://url"
-    mock_session_state.token = "token"
-    mock_session_state.kernel_id = None
+    mock_session_state = SessionState(
+        name="unique-session", token="token", url="http://url", endpoint="e1"
+    )
 
     # Setup for resolve_session
     mock_common_state.resolve_session.return_value = "unique-session"
@@ -337,12 +354,9 @@ def test_cli_session_resolution(mock_store, mock_common_state):
 
 
 def test_cli_stop(mock_client, mock_store, mock_common_state):
-    mock_session_state = MagicMock()
-    mock_session_state.endpoint = "e1"
-    mock_session_state.name = "s1"
-    mock_session_state.url = "http://url"
-    mock_session_state.token = "token"
-    mock_session_state.kernel_id = None
+    mock_session_state = SessionState(
+        name="s1", token="token", url="http://url", endpoint="e1"
+    )
     mock_store.get.return_value = mock_session_state
 
     mock_common_state.resolve_session.return_value = "s1"
@@ -390,7 +404,10 @@ def test_cli_stop_pruned_session_exits_nonzero(tmp_path, mocker):
 
 
 def test_cli_stop_all(mock_client, mock_store, mock_common_state):
-    sessions = {"s1": MagicMock(endpoint="e1"), "s2": MagicMock(endpoint="e2")}
+    sessions = {
+        "s1": SessionState(name="s1", token="t", url="u", endpoint="e1"),
+        "s2": SessionState(name="s2", token="t", url="u", endpoint="e2"),
+    }
     mock_common_state.sync_sessions.return_value = (sessions, [])
 
     result = runner.invoke(app, ["stop", "--all"])
@@ -891,9 +908,10 @@ def test_cli_logout_adc_prints_gcloud_hint(mock_common_state, mocker):
 def _real_stop_state(tmp_path, mocker):
     mocker.patch("colab_cli.cli.auto_update.run_background_check", autospec=True)
     local_state = State()
+    local_state._settings_store = SettingsStore(str(tmp_path / "settings.json"))
     local_state._store = StateStore(str(tmp_path / "sessions.json"))
-    local_state._client = MagicMock(spec=Client)
-    local_state._history = MagicMock(spec=HistoryLogger)
+    local_state._client = create_autospec(Client, instance=True)
+    local_state._history = create_autospec(HistoryLogger, instance=True)
     mocker.patch("colab_cli.common.state", local_state)
     mocker.patch("colab_cli.cli.state", local_state)
     return local_state
@@ -923,10 +941,7 @@ def test_stop_removes_attached_session_without_stopping_runtime(tmp_path, mocker
     result = runner.invoke(app, ["stop", "-s", "nb1"])
 
     assert result.exit_code == 0, result.output
-    assert result.output == (
-        "[colab] 'nb1' wasn't created by the cli and isn't stopped,"
-        " only removed from sessions list\n"
-    )
+    assert result.output == f"{session_cmd.attached_not_stopped_message('nb1')}\n"
     local_state.client.list_assignments.assert_not_called()
     local_state.client.unassign.assert_not_called()
     session_cmd.ColabRuntime.assert_not_called()
@@ -948,10 +963,7 @@ def test_stop_removes_cli_record_sharing_attached_endpoint(tmp_path, mocker):
     result = runner.invoke(app, ["stop", "-s", "cli2"])
 
     assert result.exit_code == 0, result.output
-    assert result.output == (
-        "[colab] 'cli2' wasn't created by the cli and isn't stopped,"
-        " only removed from sessions list\n"
-    )
+    assert result.output == f"{session_cmd.attached_not_stopped_message('cli2')}\n"
     local_state.client.unassign.assert_not_called()
     session_cmd.ColabRuntime.assert_not_called()
     assert local_state.store.get("cli2") is None
@@ -976,10 +988,7 @@ def test_stop_all_skips_unassign_for_attached_sessions(tmp_path, mocker):
     result = runner.invoke(app, ["stop", "--all"])
 
     assert result.exit_code == 0, result.output
-    assert (
-        "[colab] 'nb1' wasn't created by the cli and isn't stopped,"
-        " only removed from sessions list" in result.output
-    )
+    assert session_cmd.attached_not_stopped_message("nb1") in result.output
     assert "[colab] Stopped 1 session(s)." in result.output
     local_state.client.unassign.assert_called_once_with("ep-cli")
     assert local_state.store.list() == {}
@@ -1001,10 +1010,7 @@ def test_stop_all_attached_only_omits_stopped_count(tmp_path, mocker):
     result = runner.invoke(app, ["stop", "--all"])
 
     assert result.exit_code == 0, result.output
-    assert result.output == (
-        "[colab] 'nb1' wasn't created by the cli and isn't stopped,"
-        " only removed from sessions list\n"
-    )
+    assert result.output == f"{session_cmd.attached_not_stopped_message('nb1')}\n"
     local_state.client.unassign.assert_not_called()
     assert local_state.store.list() == {}
 
